@@ -8,6 +8,7 @@
 #include <SPI.h>
 #include <SdFat.h>
 #include "lisanet.h"
+#include "fwVersion.h"
 #include "types.h"
 
 #define SDS_VERSION      "0.1"
@@ -150,7 +151,7 @@ static void handle(uint8_t cmd, const uint8_t *p, size_t n) {
     switch (cmd) {
     case CMD_HELLO: {
         begin(ST_OK); put8(PROTO_VERSION); put16(MAX_DATA);
-        const char *fw = "ESFloppy 1.0 + LisaNet SD server " SDS_VERSION;
+        const char *fw = "ESFloppy " FIRMWARE_VERSION " + LisaNet SD server " SDS_VERSION;   // the real version
         putBytes(fw, strlen(fw));
         break;
     }

@@ -165,6 +165,23 @@ static uint8_t uploadClose(bool abandon) {
     return ST_OK;
 }
 
+// One spelling per file: a leading '/', no "//", no "." or ".." parts, no trailing '/'. driveFilenames only ever holds
+// such a path, so the in-use checks (which compare names, ignoring case as FAT does) cannot be fooled by "//X" or
+// "/./X" naming the same file.
+static bool plainPath(const char* p) {
+    if (p[0] != '/' || !p[1]) return false;
+    for (const char* seg = p + 1; *seg;) {
+        const char* end = strchr(seg, '/');
+        size_t n = end ? (size_t)(end - seg) : strlen(seg);
+        if (n == 0) return false;                                   // "//" or a trailing '/'
+        if ((n == 1 && seg[0] == '.') || (n == 2 && seg[0] == '.' && seg[1] == '.')) return false;
+        if (!end) break;
+        seg = end + 1;
+        if (!*seg) return false;                                    // trailing '/'
+    }
+    return true;
+}
+
 static bool getPath(const uint8_t* p, size_t n, char* out, size_t cap) {
     if (n >= cap) return false;
     memcpy(out, p, n);
@@ -244,12 +261,12 @@ static void handle(uint8_t cmd, const uint8_t* p, size_t n) {
         break;
     }
     case CMD_DRIVE_INSERT: {
-        if (n < 2 || !getPath(p + 1, n - 1, path, sizeof path)) { begin(ST_BAD_REQUEST); return; }
+        if (n < 2 || !getPath(p + 1, n - 1, path, sizeof path) || !plainPath(path)) { begin(ST_BAD_REQUEST); return; }
         uint8_t d = p[0];
         if (!driveExists(d)) { begin(ST_BAD_REQUEST); return; }
         if (currentScreen != &statusScreen) { begin(ST_UI_BUSY); return; }       // the OLED picker may be choosing
         if (diskMetadataPointers[d]->diskInserted || trackParams(d)->ejectRequested != EjectNone) { begin(ST_EXISTS); return; }
-        if (diskMetadataPointers[1 - d]->diskInserted && strcmp(path, driveFilenames[1 - d]) == 0) { begin(ST_IN_USE); return; }
+        if (diskMetadataPointers[1 - d]->diskInserted && strcasecmp(path, driveFilenames[1 - d]) == 0) { begin(ST_IN_USE); return; }
         {
             File32 f;
             if (!f.open(path, O_RDONLY) || f.isDir()) { begin(ST_NOT_FOUND); return; }
