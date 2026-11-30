@@ -3,8 +3,8 @@
 // In NORMAL mode the LisaFPGA board connects ESFloppy's link lines (FPGA_4 in, FPGA_5 out) to the WiFi board on J21, so
 // while ESFloppy is the Lisa's floppy drive the WiFi board's web page can see what is inserted, insert an image and eject.
 // Same frames as the SD server (A5 5A, CRC-32; docs/lisanet_link_protocol.md in the LisaFPGA repo), but only these
-// commands, which the SD server does not have -- so the WiFi board can tell a drive from a server, and nothing here
-// writes to the card:
+// commands, which the SD server does not have -- so the WiFi board can tell a drive from a server. Only the uploads
+// (0x55-0x57) write to the card, and only under /LISASTORE/ and their staging file:
 //   0x50 DRIVE_STATUS  -> u8 version, u8 emulMode, u8 flags (bit0 Twiggy, bit1 ESFloppy's own menu is open),
 //                         then for drive 0 and drive 1: u8 flags (bit0 exists in this mode, bit1 inserted,
 //                         bit2 eject pending), u8 name_len, name; then the firmware string
@@ -14,8 +14,21 @@
 //   0x53 DRIVE_EJECT   u8 drive, u8 force -> status. Sony drives have no eject button, so they always force-eject
 //                         (as a long SEL press does); a Twiggy can be asked to eject normally.
 //   0x54 WIFI_NOTICE   u8 state, four u8-length strings -> status. WiFi setup help for the OLED (lisanetWifi.cpp).
+//   0x55 DRIVE_UPLOAD_OPEN   u64 size, path -> status. (floppy remote 0.5) Starts writing a downloaded disk image onto the
+//                         card while ESFloppy is the drive, for the WiFi board's FujiNet M: device (Lisa Store's Mount).
+//                         Only "/LISASTORE/<name>.dc42" (UPLOAD_DIR; a plain name, no hidden or nested names), at most
+//                         UPLOAD_MAX bytes. Written to UPLOAD_TEMP, reserved contiguously first (NO_CONTIGUOUS if the
+//                         card cannot), as ESFloppy only mounts images in one unbroken run of sectors. IN_USE if that
+//                         image is in a drive. A new OPEN discards an unfinished upload.
+//   0x56 DRIVE_UPLOAD_WRITE  u64 offset, data (<= UPLOAD_CHUNK bytes) -> status, u16 written. In order: offset must be
+//                         where the last write ended (BAD_REQUEST otherwise). NO_HANDLE without an OPEN.
+//   0x57 DRIVE_UPLOAD_CLOSE  u8 abandon -> status. 0: synced, checked to be exactly the size given, and moved onto its
+//                         name (replacing an older copy that is not in a drive). 1: discarded. An upload that sees no
+//                         request for UPLOAD_IDLE_MS is discarded too (the WiFi board restarted), and so is a staged file
+//                         left from before a restart. Nothing else on the card is ever written by the drive firmware.
 // Everything runs in the SD task's idle loop, between the floppy core's track requests, exactly where the OLED UI and
-// its file picker run -- so an insert here is the same operation as one picked on the OLED.
+// its file picker run -- so an insert here is the same operation as one picked on the OLED. An upload write is one
+// card write of at most UPLOAD_CHUNK bytes, so a track request waits at most that long.
 #include <Arduino.h>
 #include <SdFat.h>
 #include "types.h"
@@ -34,13 +47,21 @@ extern TrackParams* twiggyUiTrackParams[2];
 extern Screen* currentScreen;
 extern Screen statusScreen;
 
-enum : uint8_t { ST_OK = 0, ST_NOT_FOUND = 1, ST_EXISTS = 2, ST_IO = 3, ST_BAD_REQUEST = 4, ST_UNKNOWN_CMD = 6,
-                 ST_NO_CONTIGUOUS = 8, ST_UI_BUSY = 9, ST_BAD_IMAGE = 10, ST_IN_USE = 11 };
+enum : uint8_t { ST_OK = 0, ST_NOT_FOUND = 1, ST_EXISTS = 2, ST_IO = 3, ST_BAD_REQUEST = 4, ST_NO_HANDLE = 5,
+                 ST_UNKNOWN_CMD = 6, ST_NO_CONTIGUOUS = 8, ST_UI_BUSY = 9, ST_BAD_IMAGE = 10, ST_IN_USE = 11 };
 enum : uint8_t { CMD_DRIVE_STATUS = 0x50, CMD_DRIVE_LIST = 0x51, CMD_DRIVE_INSERT = 0x52, CMD_DRIVE_EJECT = 0x53,
-                 CMD_WIFI_NOTICE = 0x54 };
+                 CMD_WIFI_NOTICE = 0x54, CMD_UPLOAD_OPEN = 0x55, CMD_UPLOAD_WRITE = 0x56, CMD_UPLOAD_CLOSE = 0x57 };
 
-#define DRV_MAX_REQ  600
+#define UPLOAD_DIR      "/LISASTORE"
+#define UPLOAD_TEMP     "/.LISANET/DLOAD.PRT"   // not the SD server's UPLOAD.PRT
+#define UPLOAD_MAX      (1024UL * 1024UL)       // the M: device's limit: any 400K or 800K Disk Copy image fits
+#define UPLOAD_CHUNK    2048
+#define UPLOAD_IDLE_MS  30000
+
+#define DRV_MAX_REQ  (9 + UPLOAD_CHUNK + 16)   // the largest request: an upload write
 #define DRV_MAX_RESP 2400
+#define DRV_RX_BUF   4096                      // > one whole request, so a frame that arrives during a track request
+                                               // waits in the UART buffer (the WiFi board sends one at a time)
 
 static HardwareSerial Link(1);
 static bool linkUp = false;
@@ -75,6 +96,74 @@ static void putStr(const char* s, size_t max) {
 static bool twiggyMode() { return configSettings.emulMode == ModeTwiggy; }
 static bool driveExists(uint8_t d) { return d == 1 || (d == 0 && twiggyMode()); }
 static TrackParams* trackParams(uint8_t d) { return twiggyMode() ? twiggyUiTrackParams[d] : sonyUiTrackParams; }
+
+// ---- Uploads (0x55-0x57) ---------------------------------------------------------------------------------------------
+static File32 upFile;
+static bool uploading = false;
+static uint64_t upSize = 0, upNext = 0;   // the size given, and the next offset expected (writes come in order)
+static char upTarget[256];
+static uint32_t upLastMs = 0;
+
+static void uploadAbandon() {
+    if (uploading) { upFile.close(); uploading = false; }
+    SDCard.remove(UPLOAD_TEMP);
+}
+
+// "/LISASTORE/<name>": one plain name ending in .dc42, made of letters, digits, '.', '_' and '-', not hidden
+static bool uploadPathOk(const char* path) {
+    size_t dl = strlen(UPLOAD_DIR);
+    if (strncmp(path, UPLOAD_DIR "/", dl + 1) != 0) return false;
+    const char* name = path + dl + 1;
+    size_t n = strlen(name);
+    if (n < 6 || n > 64 || name[0] == '.' || strcasecmp(name + n - 5, ".dc42") != 0) return false;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)name[i]) && name[i] != '.' && name[i] != '_' && name[i] != '-') return false;
+    return true;
+}
+
+static bool inADrive(const char* path) {
+    for (uint8_t d = 0; d < 2; d++)
+        if (driveExists(d) && diskMetadataPointers[d]->diskInserted && strcasecmp(driveFilenames[d], path) == 0) return true;
+    return false;
+}
+
+static uint64_t rd64(const uint8_t* p) { uint64_t v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+
+static uint8_t uploadOpen(const uint8_t* p, size_t n) {
+    if (n < 9 + 1 || n - 8 >= sizeof upTarget) return ST_BAD_REQUEST;
+    uint64_t size = rd64(p);
+    char path[256];
+    memcpy(path, p + 8, n - 8);
+    path[n - 8] = 0;
+    if (!uploadPathOk(path) || size < 84 || size > UPLOAD_MAX) return ST_BAD_REQUEST;
+    if (inADrive(path)) return ST_IN_USE;
+    uploadAbandon();
+    SDCard.mkdir(UPLOAD_DIR, true);
+    SDCard.mkdir("/.LISANET", true);
+    if (!upFile.open(UPLOAD_TEMP, O_RDWR | O_CREAT | O_TRUNC)) return ST_IO;
+    if (!upFile.preAllocate(size)) { upFile.close(); SDCard.remove(UPLOAD_TEMP); return ST_NO_CONTIGUOUS; }
+    uploading = true;
+    upSize = size;
+    upNext = 0;
+    strcpy(upTarget, path);
+    upLastMs = millis();
+    Serial.printf("[lisanet] remote: receiving %s (%llu bytes)\r\n", path, (unsigned long long)size);
+    return ST_OK;
+}
+
+static uint8_t uploadClose(bool abandon) {
+    if (!uploading) return abandon ? ST_OK : ST_NO_HANDLE;
+    if (abandon) { uploadAbandon(); Serial.println("[lisanet] remote: upload abandoned"); return ST_OK; }
+    bool ok = upNext == upSize && upFile.sync();   // every byte written, in order
+    upFile.close();
+    uploading = false;
+    if (!ok) { SDCard.remove(UPLOAD_TEMP); return ST_IO; }
+    if (inADrive(upTarget)) { SDCard.remove(UPLOAD_TEMP); return ST_IN_USE; }   // inserted from the OLED meanwhile
+    if (SDCard.exists(upTarget) && !SDCard.remove(upTarget)) { SDCard.remove(UPLOAD_TEMP); return ST_IO; }
+    if (!SDCard.rename(UPLOAD_TEMP, upTarget)) { SDCard.remove(UPLOAD_TEMP); return ST_IO; }
+    Serial.printf("[lisanet] remote: received %s\r\n", upTarget);
+    return ST_OK;
+}
 
 static bool getPath(const uint8_t* p, size_t n, char* out, size_t cap) {
     if (n >= cap) return false;
@@ -124,7 +213,7 @@ static void handle(uint8_t cmd, const uint8_t* p, size_t n) {
             put8((driveExists(d) ? 1 : 0) | (in ? 2 : 0) | (ej ? 4 : 0));
             putStr(in ? driveFilenames[d] : "", 255);
         }
-        putStr("ESFloppy " FIRMWARE_VERSION " + LisaNet floppy remote 0.4", 64);
+        putStr("ESFloppy " FIRMWARE_VERSION " + LisaNet floppy remote 0.5", 64);
         break;
     }
     case CMD_DRIVE_LIST: {
@@ -195,6 +284,25 @@ static void handle(uint8_t cmd, const uint8_t* p, size_t n) {
         lisanetWifiNotice(p, n);
         begin(ST_OK);
         break;
+    case CMD_UPLOAD_OPEN:
+        begin(uploadOpen(p, n));
+        break;
+    case CMD_UPLOAD_WRITE: {
+        if (n < 8 || n - 8 > UPLOAD_CHUNK) { begin(ST_BAD_REQUEST); return; }
+        if (!uploading) { begin(ST_NO_HANDLE); return; }
+        uint64_t off = rd64(p);
+        size_t len = n - 8;
+        if (off != upNext || off + len > upSize) { begin(ST_BAD_REQUEST); return; }
+        upLastMs = millis();
+        if (!upFile.seekSet(off) || upFile.write(p + 8, len) != len) { begin(ST_IO); return; }
+        upNext += len;
+        begin(ST_OK);
+        put16(len);
+        break;
+    }
+    case CMD_UPLOAD_CLOSE:
+        begin(uploadClose(n >= 1 && p[0] == 1));
+        break;
     default:
         begin(ST_UNKNOWN_CMD);     // never sent back: see frame() -- a drive stays silent to the SD server's commands
     }
@@ -212,7 +320,7 @@ static void frame() {
     uint8_t cmd = rx[2], seq = rx[3];
     // Only the drive commands are answered. The SD server's commands (HELLO, LIST, ...) get no reply, so the WiFi board
     // still sees "no SD server" in NORMAL mode and never mistakes the drive for one.
-    if (cmd < CMD_DRIVE_STATUS || cmd > CMD_WIFI_NOTICE) return;
+    if (cmd < CMD_DRIVE_STATUS || cmd > CMD_UPLOAD_CLOSE) return;
     handle(cmd, rx + 6, len);
     uint8_t hdr[6] = {0xA5, 0x5A, (uint8_t)(cmd | 0x80), seq, (uint8_t)respLen, (uint8_t)(respLen >> 8)};
     uint32_t c = crcUpdate(crcUpdate(0xFFFFFFFFu, hdr + 2, 4), resp, respLen) ^ 0xFFFFFFFFu;
@@ -230,12 +338,17 @@ void lisanetDrivePoll() {
         if (!rxHighSince) { rxHighSince = millis() | 1; return; }
         if (millis() - rxHighSince < 200) return;
         crcInit();
-        Link.setRxBufferSize(1024);
+        Link.setRxBufferSize(DRV_RX_BUF);
         Link.setTxBufferSize(DRV_MAX_RESP + 16);
         Link.begin(LISANET_LINK_BAUD, SERIAL_8N1, LISANET_LINK_RX_PIN, LISANET_LINK_TX_PIN);
         linkUp = true;
+        SDCard.remove(UPLOAD_TEMP);                            // a download cut short by a restart
         Serial.println("[lisanet] floppy remote control: link up");
         return;
+    }
+    if (uploading && millis() - upLastMs > UPLOAD_IDLE_MS) {   // the WiFi board gave up or restarted mid-download
+        uploadAbandon();
+        Serial.println("[lisanet] remote: upload timed out; discarded");
     }
     if (have && millis() - lastByte > 100) have = 0;          // abandon a frame that stopped arriving
     while (Link.available()) {
