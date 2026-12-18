@@ -89,9 +89,12 @@ bool lisanetMenuShowing() {
     return menuOpen() || adjusting();
 }
 
-#define MENU_ITEMS 9
+// Item numbers as the FPGA's menu_sel counts them (FPGA control version 5 and later; version 4 had no 1440X720 row, so
+// its SAVE SETTINGS and EXIT were 7 and 8). The TV calls row 7 "NATIVE 1440X720"; that and a value do not fit 128 px.
+#define MENU_ITEMS 10
 static const char* const LABELS[MENU_ITEMS] = {"ESP32 MODE", "RESOLUTION", "ADJUST HORIZ", "ADJUST VERT",
-                                               "CPU SPEED", "MAX CONTRAST", "TV MENU", "SAVE SETTINGS", "EXIT"};
+                                               "CPU SPEED", "MAX CONTRAST", "TV MENU", "1440X720", "SAVE SETTINGS",
+                                               "EXIT"};
 
 // The value column, worded as on the TV
 static void itemValue(uint8_t item, char* out, size_t cap) {
@@ -105,7 +108,9 @@ static void itemValue(uint8_t item, char* out, size_t cap) {
     case 4: snprintf(out, cap, "%s", (st[1] & 0x80) ? speeds[st[2] & 3] : "SWITCHES"); break;
     case 5: snprintf(out, cap, "%s", (st[1] & 0x01) ? "ON" : "OFF"); break;
     case 6: snprintf(out, cap, "%s", (st[12] & 0x80) ? "OFF" : "ON"); break;
-    case 7: snprintf(out, cap, "%s", (st[1] & 0x40) ? "SAVING" : (st[1] & 0x20) ? "SAVED" : "DEFAULT"); break;
+    // NATIVE 1440X720: not offered in 1024x768; a change made with the Lisa on needs a restart (status byte 2 bit 7)
+    case 7: snprintf(out, cap, "%s", st[0] == 2 ? "1080ONLY" : (st[2] & 0x80) ? "RESTART" : (st[2] & 0x40) ? "ON" : "OFF"); break;
+    case 8: snprintf(out, cap, "%s", (st[1] & 0x40) ? "SAVING" : (st[1] & 0x20) ? "SAVED" : "DEFAULT"); break;
     default: out[0] = 0;
     }
 }
